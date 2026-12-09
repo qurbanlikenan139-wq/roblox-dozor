@@ -44,7 +44,7 @@ def http(url, post=None, tries=3):
         except Exception as e:
             code = getattr(e, "code", 0)
             if code in (400, 403, 404, 422) or i == tries - 1:
-                print("  ! %s -> %s" % (url[:90], e), file=sys.stderr)
+                print("  ! %s -> %s" % (("telegram" if "api.telegram.org" in url else url[:90]), e), file=sys.stderr)
                 return None
             time.sleep(15 if code == 429 else 2 * (i + 1))
 
