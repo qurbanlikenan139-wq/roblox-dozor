@@ -317,7 +317,9 @@ def tg(text):
         return False
     r = http("https://api.telegram.org/bot%s/sendMessage" % tok,
              post=dict(chat_id=chat, text=text, parse_mode="HTML", disable_web_page_preview=True))
-    return bool(r and r.get("ok"))
+    ok = bool(r and r.get("ok"))
+    print("  telegram: %s" % ("доставлено, message_id=%s" % r["result"]["message_id"] if ok else "НЕ отправлено"), file=sys.stderr, flush=True)
+    return ok
 
 
 # ---------------------------------------------------------------- прогон
