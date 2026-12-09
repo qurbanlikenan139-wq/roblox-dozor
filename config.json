@@ -1,0 +1,21 @@
+{
+  "devices": ["high_end_phone", "computer"],
+  "sort_pages": 3,
+  "keep_hours": 72,
+  "track_max_age_days": 21,
+  "detect": {
+    "hot_age": 10, "hot_min": 8000,
+    "seed_age": 14, "seed_min": 3000,
+    "sprout_age": 4, "sprout_min": 800,
+    "growth24": 2.0, "growth6": 1.5,
+    "found_velocity": 500
+  },
+  "family": { "age": 14, "min_each": 300, "min_n": 3, "min_leader": 1500 },
+  "queries": [
+    "steal a", "steal an", "steal a brainrot", "steal an egg", "break and steal", "for animals", "for brainrots", "for eggs",
+    "throw", "snipe", "shoot", "kick", "launch", "catch", "hatch", "egg", "pets", "grow a", "garden",
+    "+1", "keyboard escape", "tsunami", "lava", "train", "treadmill", "lucky block", "ride a", "fish", "dig", "mine",
+    "tycoon", "simulator", "idle", "rng", "merge", "brainrot", "survive", "escape", "climb", "run a", "be a",
+    "ragdoll", "crash", "realistic", "playground", "says", "anomaly", "area 51", "monkey", "spider", "draw"
+  ]
+}

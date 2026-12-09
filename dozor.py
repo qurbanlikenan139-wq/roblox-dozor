@@ -1,0 +1,378 @@
+# -*- coding: utf-8 -*-
+"""Дозор — ловит волны Roblox раньше 100k онлайна.
+
+Раз в час: чарты Roblox (explore-api) + поиск по словам шаблонов -> молодые игры -> ряд онлайна
+(state/state.json) -> три сигнала в Telegram:
+  HOT     — игра моложе 10 дней, 8k+ онлайна, растёт ×2 за сутки (или найдена уже такой)
+  SEED    — моложе 10 дней, 2k+ и ×2 за сутки (или ×1.5 за 6 ч)
+  SPROUT  — моложе 4 дней, 800+ и ×2 (самый ранний, самый шумный)
+  FAMILY  — 3+ новых игр с одним шаблоном названия (Steal a *, * For Animals, Throw *) и у одной 1.5k+
+
+Запуск:  python dozor.py run          — боевой прогон (нужны TG_TOKEN, TG_CHAT; без них печатает)
+         python dozor.py run --dry    — ничего не отправлять
+         python dozor.py replay <tracker.sqlite>  — прогнать детектор по чужой истории (проверка порогов)
+Только стандартная библиотека. Проверка сертификатов НЕ отключается.
+"""
+import sys, os, re, json, time, uuid, html, sqlite3, urllib.request, urllib.parse
+from datetime import datetime, timedelta, timezone
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CFG = json.load(open(os.path.join(HERE, "config.json"), encoding="utf-8"))
+STATE_PATH = os.path.join(HERE, "state", "state.json")
+UA = {"User-Agent": "Mozilla/5.0 (dozor)"}
+SID = str(uuid.uuid4())
+RANK = {"SPROUT": 1, "SEED": 2, "HOT": 3}
+
+
+# ---------------------------------------------------------------- сеть
+def http(url, post=None, tries=3):
+    data = json.dumps(post).encode() if post is not None else None
+    req = urllib.request.Request(url, data=data, headers=dict(UA, **{"Content-Type": "application/json"}))
+    for i in range(tries):
+        try:
+            return json.loads(urllib.request.urlopen(req, timeout=30).read().decode())
+        except Exception as e:
+            code = getattr(e, "code", 0)
+            if code in (400, 403, 404, 422) or i == tries - 1:
+                print("  ! %s -> %s" % (url[:90], e), file=sys.stderr)
+                return None
+            time.sleep(15 if code == 429 else 2 * (i + 1))
+
+
+def sorts_games():
+    """Все сорты главной + первые страницы внутри каждого. -> {universeId: {...}}"""
+    out = {}
+    for device in CFG["devices"]:
+        token, got_sorts = None, 0
+        for _ in range(10):
+            u = ("https://apis.roblox.com/explore-api/v1/get-sorts?sessionId=%s&device=%s&country=all" % (SID, device))
+            if token:
+                u += "&sortsPageToken=" + urllib.parse.quote(token)
+            r = http(u)
+            if not r:
+                break
+            for s in r.get("sorts", []):
+                if s.get("contentType") != "Games":
+                    continue
+                got_sorts += 1
+                games = list(s.get("games") or [])
+                tk = None
+                for _p in range(CFG["sort_pages"]):
+                    cu = ("https://apis.roblox.com/explore-api/v1/get-sort-content?sessionId=%s&sortId=%s&device=%s&country=all"
+                          % (SID, s["sortId"], device))
+                    if tk:
+                        cu += "&pageToken=" + urllib.parse.quote(tk)
+                    cr = http(cu)
+                    if not cr:
+                        break
+                    games += cr.get("games", [])
+                    tk = cr.get("nextPageToken")
+                    if not tk:
+                        break
+                    time.sleep(0.2)
+                for g in games:
+                    if g.get("universeId"):
+                        out.setdefault(g["universeId"], dict(name=g.get("name"), place=g.get("rootPlaceId"),
+                                                            playing=g.get("playerCount") or 0, via="sort:" + s["sortId"]))
+            token = r.get("nextSortsPageToken")
+            if not token:
+                break
+        if got_sorts:
+            break
+    return out
+
+
+def search_games():
+    out = {}
+    for q in CFG["queries"]:
+        r = http("https://apis.roblox.com/search-api/omni-search?searchQuery=%s&sessionId=%s&pageType=all"
+                 % (urllib.parse.quote(q), SID))
+        for grp in (r or {}).get("searchResults", []):
+            for c in grp.get("contents", []):
+                if c.get("contentType") == "Game" and not c.get("isSponsored") and c.get("universeId"):
+                    out.setdefault(c["universeId"], dict(name=c.get("name"), place=c.get("rootPlaceId"),
+                                                         playing=c.get("playerCount") or 0, via="search:" + q))
+        time.sleep(0.25)
+    return out
+
+
+def live(ids):
+    """games API: онлайн, дата создания, создатель. Принимает universeId."""
+    res = {}
+    ids = list(ids)
+    for i in range(0, len(ids), 50):
+        r = http("https://games.roblox.com/v1/games?universeIds=" + ",".join(map(str, ids[i:i + 50])))
+        for g in (r or {}).get("data", []):
+            res[g["id"]] = g
+        time.sleep(0.2)
+    return res
+
+
+# ---------------------------------------------------------------- состояние
+def load_state():
+    try:
+        return json.load(open(STATE_PATH, encoding="utf-8"))
+    except Exception:
+        return {"games": {}, "families": {}, "meta": {}}
+
+
+def save_state(st):
+    os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
+    json.dump(st, open(STATE_PATH, "w", encoding="utf-8"), ensure_ascii=False, separators=(",", ":"))
+
+
+def iso(t):
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse(s):
+    return datetime.fromisoformat(s.replace("Z", "+00:00")).astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def add_point(g, now, playing):
+    s = g.setdefault("s", [])
+    if s and (now - parse(s[-1][0])).total_seconds() < 20 * 60:
+        s[-1] = [iso(now), playing]
+    else:
+        s.append([iso(now), playing])
+    cut = now - timedelta(hours=CFG["keep_hours"])
+    g["s"] = [p for p in s if parse(p[0]) >= cut]
+
+
+def prune(st, now):
+    keep = {}
+    for u, g in st["games"].items():
+        age = (now - parse(g["created"])).total_seconds() / 86400
+        last = (g.get("s") or [[None, 0]])[-1]
+        seen_h = (now - parse(g["seen"])).total_seconds() / 3600
+        if age <= CFG["track_max_age_days"] and seen_h < 72 and (age <= 3 or max(p[1] for p in g.get("s", [[0, 0]])) >= 300):
+            keep[u] = g
+    st["games"] = keep
+
+
+# ---------------------------------------------------------------- шаблон названия
+STOP = set("a an the of to in on at for and or my your with by is be x vs from".split())
+GENERIC = set("simulator tycoon update new roblox game games tower obby beta alpha testing test early access".split())
+
+
+def tokens(name):
+    n = re.sub(r"\[[^\]]*\]|\([^)]*\)|\{[^}]*\}", " ", name or "")
+    return re.findall(r"[a-z0-9+']+", n.lower())
+
+
+def keys(name):
+    t = tokens(name)
+    out = set()
+    if len(t) >= 2:
+        for k in ("p:" + " ".join(t[:2]), "s:" + " ".join(t[-2:])):
+            words = k[2:].split()
+            sig = [w for w in words if w not in STOP and w not in GENERIC]
+            if sig and not all(w.isdigit() for w in sig):
+                out.add(k)
+    return out
+
+
+# ---------------------------------------------------------------- детектор
+def at_hours_ago(g, now, hours, lo=0.75, hi=1.3):
+    best, bd = None, 9e9
+    for ts, p in g.get("s", []):
+        h = (now - parse(ts)).total_seconds() / 3600
+        if hours * lo <= h <= hours * hi and abs(h - hours) < bd:
+            best, bd = p, abs(h - hours)
+    return best
+
+
+def detect(st, now):
+    """Чистая функция над состоянием. Возвращает список тревог и помечает их в state."""
+    D = CFG["detect"]
+    alerts = []
+    for u, g in st["games"].items():
+        s = g.get("s") or []
+        if not s:
+            continue
+        age = (now - parse(g["created"])).total_seconds() / 86400
+        p = s[-1][1]
+        p24, p6 = at_hours_ago(g, now, 24), at_hours_ago(g, now, 6)
+        g24 = (p / p24) if p24 and p24 > 0 else None
+        g6 = (p / p6) if p6 and p6 > 0 else None
+        found_big = (now - parse(g["first"])).total_seconds() < 4 * 3600
+        tier = None
+        if age <= D["hot_age"] and p >= D["hot_min"] and ((g24 or 0) >= D["growth24"] or found_big):
+            tier = "HOT"
+        elif age <= D["seed_age"] and p >= D["seed_min"] and (
+                (g24 or 0) >= D["growth24"] or (g6 or 0) >= D["growth6"]
+                or (found_big and p / max(age, 1.0) >= D["found_velocity"])):
+            tier = "SEED"
+        elif age <= D["sprout_age"] and p >= D["sprout_min"] and (g24 or 0) >= D["growth24"]:
+            tier = "SPROUT"
+        if tier and RANK[tier] > RANK.get(g.get("alert", ""), 0):
+            g["alert"] = tier
+            alerts.append(dict(kind=tier, u=u, g=g, age=age, p=p, g24=g24, g6=g6))
+    # семьи
+    fam = {}
+    for u, g in st["games"].items():
+        s = g.get("s") or []
+        age = (now - parse(g["created"])).total_seconds() / 86400
+        if not s or age > CFG["family"]["age"] or s[-1][1] < CFG["family"]["min_each"]:
+            continue
+        for k in keys(g["name"]):
+            fam.setdefault(k, []).append((s[-1][1], u, g))
+    for k, lst in fam.items():
+        creators = {x[2].get("creator") for x in lst}
+        lst.sort(key=lambda x: -x[0])
+        if len(lst) < CFG["family"]["min_n"] or len(creators) < 2 or lst[0][0] < CFG["family"]["min_leader"]:
+            continue
+        prev = st["families"].get(k, {})
+        if prev and len(lst) < 2 * prev.get("n", 0) and (now - parse(prev["ts"])).total_seconds() < 3 * 86400:
+            continue
+        st["families"][k] = dict(n=len(lst), ts=iso(now))
+        alerts.append(dict(kind="FAMILY", key=k, lst=lst))
+    return alerts
+
+
+# ---------------------------------------------------------------- Telegram
+def fmt(a, now):
+    e = html.escape
+    if a["kind"] == "FAMILY":
+        lst = a["lst"]
+        key = a["key"][2:]
+        head = "🌊 <b>СЕМЬЯ «%s»</b>: %d новых игр (≤14 дн), у лидера %s" % (
+            e(("%s…" if a["key"][0] == "p" else "…%s") % key), len(lst), "{:,}".format(lst[0][0]))
+        rows = []
+        for p, u, g in lst[:6]:
+            age = (now - parse(g["created"])).total_seconds() / 86400
+            rows.append('• <a href="https://www.roblox.com/games/%s">%s</a> — %s, %.0f дн' % (g["place"], e(g["name"][:48]), "{:,}".format(p), age))
+        return head + "\n" + "\n".join(rows) + "\n\nНовая семья — окно, пока копий мало."
+    g = a["g"]
+    icon = {"HOT": "🔥 <b>HOT</b>", "SEED": "🌱 <b>SEED</b>", "SPROUT": "🌿 <b>SPROUT</b>"}[a["kind"]]
+    gr = ""
+    if a["g24"]:
+        gr += " · ×%.1f за сутки" % a["g24"]
+    if a["g6"]:
+        gr += " · ×%.1f за 6 ч" % a["g6"]
+    fam = [k for k in keys(g["name"])]
+    return '%s <a href="https://www.roblox.com/games/%s">%s</a>\n%s онлайн · %.1f дн%s\nшаблон: %s' % (
+        icon, g["place"], e(g["name"][:60]), "{:,}".format(a["p"]), a["age"], gr, e(", ".join(k[2:] for k in fam) or "—"))
+
+
+def tg(text):
+    tok, chat = os.environ.get("TG_TOKEN"), os.environ.get("TG_CHAT")
+    if not tok or not chat:
+        print("[нет TG_TOKEN/TG_CHAT] " + re.sub(r"<[^>]+>", "", text))
+        return False
+    r = http("https://api.telegram.org/bot%s/sendMessage" % tok,
+             post=dict(chat_id=chat, text=text, parse_mode="HTML", disable_web_page_preview=True))
+    return bool(r and r.get("ok"))
+
+
+# ---------------------------------------------------------------- прогон
+def run(dry=False):
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    st = load_state()
+    found = sorts_games()
+    n_sort = len(found)
+    for u, v in search_games().items():
+        found.setdefault(u, v)
+    print("кандидатов: %d (из чартов %d)" % (len(found), n_sort), file=sys.stderr)
+    if n_sort < 30:
+        last = st["meta"].get("broken_alert")
+        if not last or (now - parse(last)).total_seconds() > 6 * 3600:
+            st["meta"]["broken_alert"] = iso(now)
+            if not dry:
+                tg("⚠️ Дозор: чарты Roblox вернули %d игр (ждали 200+). Сбор сломан или нас режут." % n_sort)
+        save_state(st)
+        return 1
+    need = [u for u in found if str(u) not in st["games"]] + [int(u) for u in st["games"]]
+    meta = live(sorted(set(need)))
+    for u, m in meta.items():
+        k = str(u)
+        g = st["games"].get(k)
+        if not g:
+            if not m.get("created"):
+                continue
+            g = st["games"][k] = dict(name=m["name"], place=m.get("rootPlaceId"), created=m["created"],
+                                      creator=(m.get("creator") or {}).get("id"), first=iso(now))
+        g["name"] = m["name"]
+        g["seen"] = iso(now)
+        add_point(g, now, m.get("playing") or 0)
+    prune(st, now)
+    alerts = detect(st, now)
+    if not st["meta"].get("init"):
+        # первый прогон: всё, что уже в чартах, пометили как виденное, но молчим
+        print("первый прогон: %d тревог подавлено (базовая линия)" % len(alerts), file=sys.stderr)
+        alerts = []
+        st["meta"]["init"] = iso(now)
+        if not dry:
+            tg("🛰 Дозор запущен. Базовая линия снята: слежу за %d играми. Дальше — только новое." % len(st["games"]))
+    alerts.sort(key=lambda a: -(RANK.get(a["kind"], 4)))
+    sent = 0
+    for a in alerts:
+        text = fmt(a, now)
+        if dry:
+            print(re.sub(r"<[^>]+>", "", text) + "\n")
+        elif tg(text):
+            sent += 1
+        time.sleep(0.5)
+    # пульс раз в сутки
+    day = now.strftime("%Y-%m-%d")
+    if now.hour >= 6 and st["meta"].get("pulse") != day:
+        young = sum(1 for g in st["games"].values() if (now - parse(g["created"])).days <= 10)
+        st["meta"]["pulse"] = day
+        if not dry:
+            tg("✅ Дозор жив: слежу за %d играми (%d моложе 10 дн), чарт-игр в этом прогоне %d." % (len(st["games"]), young, n_sort))
+    save_state(st)
+    print("тревог: %d, отправлено: %d" % (len(alerts), sent), file=sys.stderr)
+    return 0
+
+
+# ---------------------------------------------------------------- проверка на истории
+def replay(dbpath):
+    """Дневные пики чужой базы -> по одному «прогону» в сутки. Показывает, когда сработал бы Дозор и сколько дней до 100k."""
+    P = parse
+    c = sqlite3.connect(dbpath)
+    games = {u: (n, cr) for u, n, cr in c.execute("select universe_id,name,created_at from games where created_at>='2026-10-25'")}
+    days = collections_days = {}
+    series = {}
+    for u, day, pk in c.execute("select universe_id,day,peak_playing from daily order by universe_id,day"):
+        if u in games:
+            series.setdefault(u, []).append((day, pk or 0))
+            days[day] = 1
+    st = {"games": {}, "families": {}, "meta": {}}
+    fired, reach = [], {}
+    for day in sorted(days):
+        now = datetime.fromisoformat(day) + timedelta(hours=12)
+        for u, ser in series.items():
+            d = dict(ser).get(day)
+            if d is None:
+                continue
+            n, cr = games[u]
+            g = st["games"].setdefault(str(u), dict(name=n, place=u, created=cr, creator=u, first=iso(now)))
+            g["seen"] = iso(now)
+            add_point(g, now, d)
+            reach[u] = max(reach.get(u, 0), d)
+        for a in detect(st, now):
+            fired.append((day, a))
+    print("тревог за период: %d" % len(fired))
+    first100 = {}
+    for u, ser in series.items():
+        for day, pk in ser:
+            if pk >= 100000:
+                first100[u] = day
+                break
+    for day, a in fired:
+        if a["kind"] == "FAMILY":
+            print("%s FAMILY %-24s n=%d лидер %d" % (day, a["key"], len(a["lst"]), a["lst"][0][0]))
+        else:
+            u = int(a["u"])
+            lead = ""
+            if u in first100:
+                lead = "  -> 100k через %d дн" % (datetime.fromisoformat(first100[u]) - datetime.fromisoformat(day)).days
+            print("%s %-6s %-34s возр %4.1f онлайн %6d x%s пик %d%s" % (
+                day, a["kind"], a["g"]["name"][:34], a["age"], a["p"], ("%.1f" % a["g24"]) if a["g24"] else "-", reach[u], lead))
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 2 and sys.argv[1] == "replay":
+        replay(sys.argv[2])
+    else:
+        sys.exit(run(dry="--dry" in sys.argv))
