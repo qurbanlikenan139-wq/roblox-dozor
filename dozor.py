@@ -70,7 +70,7 @@ def charts(country, device, deep):
                           % (SID, s["sortId"], device, country))
                     if tk:
                         cu += "&pageToken=" + urllib.parse.quote(tk)
-                    cr = http(cu)
+                    cr = http(cu, tries=1)
                     if not cr:
                         break
                     games += cr.get("games", [])
@@ -140,14 +140,19 @@ def search_games(st):
 
 
 def live(ids):
-    """games API: онлайн, дата создания, создатель. Принимает universeId."""
-    res = {}
+    """games API: онлайн, дата создания, создатель. Принимает universeId. 4 потока по 50 id."""
+    from concurrent.futures import ThreadPoolExecutor
     ids = list(ids)
-    for i in range(0, len(ids), 50):
-        r = http("https://games.roblox.com/v1/games?universeIds=" + ",".join(map(str, ids[i:i + 50])))
-        for g in (r or {}).get("data", []):
-            res[g["id"]] = g
-        time.sleep(0.2)
+    chunks = [ids[i:i + 50] for i in range(0, len(ids), 50)]
+    res = {}
+
+    def one(ch):
+        return http("https://games.roblox.com/v1/games?universeIds=" + ",".join(map(str, ch)))
+
+    with ThreadPoolExecutor(4) as ex:
+        for r in ex.map(one, chunks):
+            for g in (r or {}).get("data", []):
+                res[g["id"]] = g
     return res
 
 
@@ -362,7 +367,10 @@ def run(dry=False):
                 tg("⚠️ Дозор: чарты Roblox вернули %d игр (ждали 200+). Сбор сломан или нас режут." % n_sort)
         save_state(st)
         return 1
-    need = [u for u in found if str(u) not in st["games"]] + [int(u) for u in st["games"]]
+    # новые кандидаты — только с онлайном >= min_lookup по чарту (мельче не интересно), уже отслеживаемые — всегда
+    lo = CFG.get("min_lookup", 300)
+    need = [u for u, v in found.items() if str(u) not in st["games"] and (v.get("playing") or 0) >= lo] + [int(u) for u in st["games"]]
+    print("запрос деталей: %d игр из %d" % (len(set(need)), len(found)), file=sys.stderr, flush=True)
     meta = live(sorted(set(need)))
     for u, m in meta.items():
         k = str(u)
