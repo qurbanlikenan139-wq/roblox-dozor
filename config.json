@@ -10,6 +10,7 @@
     "growth24": 2.0, "growth6": 1.5,
     "found_velocity": 500
   },
+  "climb": { "age": 30, "milestones": [10000, 30000, 60000, 100000], "rocket": 2.0, "rocket_max": 150000, "gate_low": 1.5, "age_low": 21 },
   "family": { "age": 14, "min_each": 300, "min_n": 3, "min_leader": 1500 },
   "queries": [
     "steal a", "steal an", "steal a brainrot", "steal an egg", "break and steal", "for animals", "for brainrots", "for eggs",

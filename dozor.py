@@ -208,6 +208,37 @@ def detect(st, now):
         if tier and RANK[tier] > RANK.get(g.get("alert", ""), 0):
             g["alert"] = tier
             alerts.append(dict(kind=tier, u=u, g=g, age=age, p=p, g24=g24, g6=g6))
+    # CLIMB — страховка: проспали выход, ловим на подъёме 10k -> 100k (и ракеты ×2 за 48 ч)
+    C = CFG["climb"]
+    for u, g in st["games"].items():
+        s = g.get("s") or []
+        if not s:
+            continue
+        age = (now - parse(g["created"])).total_seconds() / 86400
+        p = s[-1][1]
+        if age > C["age"] or p < C["milestones"][0]:
+            continue
+        mile = max(m for m in C["milestones"] if m <= p)
+        p48 = at_hours_ago(g, now, 48)
+        rocket = bool(p48 and p48 > 0 and p / p48 >= C["rocket"] and p < C["rocket_max"])
+        new_mile = mile > g.get("mile", 0)
+        if new_mile and mile == C["milestones"][0]:
+            # самый низкий порог — шумный: только на разгоне или при первом появлении, и не у старых
+            moving = bool(p48 and p48 > 0 and p / p48 >= C["gate_low"])
+            fresh = (now - parse(g["first"])).total_seconds() < 4 * 3600
+            if age > C["age_low"] or not (moving or fresh):
+                new_mile = False
+        new_rocket = rocket and not g.get("rocket")
+        if g.get("alert") and mile < C["milestones"][-1]:
+            # уже ловили HOT/SEED — CLIMB только страховка для проспанных; повтор — лишь на 100k
+            g["mile"] = max(mile, g.get("mile", 0))
+            new_mile = new_rocket = False
+        if new_mile or new_rocket:
+            g["mile"] = max(mile, g.get("mile", 0))
+            if rocket:
+                g["rocket"] = 1
+            alerts.append(dict(kind="CLIMB", u=u, g=g, age=age, p=p, mile=mile, rocket=rocket,
+                               g48=(p / p48) if p48 else None))
     # семьи
     fam = {}
     for u, g in st["games"].items():
@@ -244,6 +275,11 @@ def fmt(a, now):
             rows.append('• <a href="https://www.roblox.com/games/%s">%s</a> — %s, %.0f дн' % (g["place"], e(g["name"][:48]), "{:,}".format(p), age))
         return head + "\n" + "\n".join(rows) + "\n\nНовая семья — окно, пока копий мало."
     g = a["g"]
+    if a["kind"] == "CLIMB":
+        head = "🚀 <b>РАКЕТА</b>" if a["rocket"] else "📈 <b>КЛАЙМБ %dk</b>" % (a["mile"] // 1000)
+        gr = (" · ×%.1f за 48 ч" % a["g48"]) if a["g48"] else ""
+        return '%s <a href="https://www.roblox.com/games/%s">%s</a>\n%s онлайн · %.1f дн%s\nещё не 100k — окно клона открыто, считаем дни.' % (
+            head, g["place"], e(g["name"][:60]), "{:,}".format(a["p"]), a["age"], gr)
     icon = {"HOT": "🔥 <b>HOT</b>", "SEED": "🌱 <b>SEED</b>", "SPROUT": "🌿 <b>SPROUT</b>"}[a["kind"]]
     gr = ""
     if a["g24"]:
@@ -368,7 +404,7 @@ def replay(dbpath):
             if u in first100:
                 lead = "  -> 100k через %d дн" % (datetime.fromisoformat(first100[u]) - datetime.fromisoformat(day)).days
             print("%s %-6s %-34s возр %4.1f онлайн %6d x%s пик %d%s" % (
-                day, a["kind"], a["g"]["name"][:34], a["age"], a["p"], ("%.1f" % a["g24"]) if a["g24"] else "-", reach[u], lead))
+                day, a["kind"], a["g"]["name"][:34], a["age"], a["p"], ("%.1f" % a["g24"]) if a.get("g24") else "-", reach[u], lead))
 
 
 if __name__ == "__main__":
