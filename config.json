@@ -4,7 +4,7 @@
   "baseline_version": 2,
   "sort_pages": 3,
   "budget_s": 540,
-  "queries_per_run": 0,
+  "queries_per_run": 3,
   "min_lookup": 300,
   "gap_alert_h": 3,
   "search_gap_s": 31,

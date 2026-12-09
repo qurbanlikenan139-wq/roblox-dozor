@@ -489,8 +489,54 @@ def replay(dbpath):
                 day, a["kind"], a["g"]["name"][:34], a["age"], a["p"], ("%.1f" % a["g24"]) if a.get("g24") else "-", reach[u], lead))
 
 
+def push_state():
+    """Состояние -> ветка state одним коммитом. После каждого круга, чтобы падение не стоило больше одного круга."""
+    import subprocess
+    repo, tok = os.environ.get("GITHUB_REPOSITORY"), os.environ.get("GITHUB_TOKEN")
+    if not repo or not tok:
+        return
+    d = os.path.dirname(STATE_PATH)
+    run_ = lambda *a: subprocess.run(a, cwd=d, check=True, capture_output=True, text=True)
+    try:
+        import shutil
+        shutil.rmtree(os.path.join(d, ".git"), ignore_errors=True)
+        run_("git", "init", "-q", "-b", "state")
+        run_("git", "remote", "add", "origin", "https://x-access-token:%s@github.com/%s.git" % (tok, repo))
+        run_("git", "add", "-A")
+        run_("git", "-c", "user.name=dozor", "-c", "user.email=dozor@users.noreply.github.com", "commit", "-qm", "state " + iso(datetime.now(timezone.utc)))
+        run_("git", "push", "-q", "-f", "origin", "state")
+        print("  state -> ветка state сохранён", file=sys.stderr, flush=True)
+    except Exception as e:
+        print("  ! сохранение state не удалось: %s" % getattr(e, "stderr", e), file=sys.stderr, flush=True)
+
+
+def loop(total_min, every_min):
+    """Долгий режим: круг каждые every_min минут, пока не выйдет total_min. Каждый круг изолирован: упал — следующий всё равно пойдёт."""
+    global START
+    import traceback
+    end = time.time() + total_min * 60
+    n = 0
+    while True:
+        t0 = time.time()
+        START = t0
+        n += 1
+        print("=== круг %d, %s UTC" % (n, datetime.now(timezone.utc).strftime("%H:%M:%S")), file=sys.stderr, flush=True)
+        try:
+            run()
+        except Exception:
+            traceback.print_exc()
+        push_state()
+        nxt = t0 + every_min * 60
+        if nxt + 150 > end:
+            break
+        time.sleep(max(0, nxt - time.time()))
+    print("цепочка: время вышло, %d кругов" % n, file=sys.stderr, flush=True)
+
+
 if __name__ == "__main__":
     if len(sys.argv) >= 2 and sys.argv[1] == "replay":
         replay(sys.argv[2])
+    elif len(sys.argv) >= 2 and sys.argv[1] == "loop":
+        loop(int(sys.argv[2]), int(sys.argv[3]))
     else:
         sys.exit(run(dry="--dry" in sys.argv))
