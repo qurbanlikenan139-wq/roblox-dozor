@@ -18,6 +18,10 @@ from datetime import datetime, timedelta, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CFG = json.load(open(os.path.join(HERE, "config.json"), encoding="utf-8"))
+if os.environ.get("DOZOR_QUERIES"):
+    CFG["queries_per_run"] = int(os.environ["DOZOR_QUERIES"])
+if os.environ.get("DOZOR_BUDGET"):
+    CFG["budget_s"] = int(os.environ["DOZOR_BUDGET"])
 STATE_PATH = os.path.join(HERE, "state", "state.json")
 UA = {"User-Agent": "Mozilla/5.0 (dozor)"}
 SID = str(uuid.uuid4())
@@ -45,27 +49,25 @@ def http(url, post=None, tries=3):
             time.sleep(15 if code == 429 else 2 * (i + 1))
 
 
-def sorts_games():
-    """Все сорты главной + первые страницы внутри каждого. -> {universeId: {...}}"""
-    out = {}
-    for device in CFG["devices"]:
-        token, got_sorts = None, 0
-        for _ in range(10):
-            u = ("https://apis.roblox.com/explore-api/v1/get-sorts?sessionId=%s&device=%s&country=all" % (SID, device))
-            if token:
-                u += "&sortsPageToken=" + urllib.parse.quote(token)
-            r = http(u)
-            if not r:
-                break
-            for s in r.get("sorts", []):
-                if s.get("contentType") != "Games":
-                    continue
-                got_sorts += 1
-                games = list(s.get("games") or [])
+def charts(country, device, deep):
+    """Чарты одной страны/устройства: get-sorts с пагинацией (+ при deep — страницы внутри сорта). Не режется."""
+    out, token = {}, None
+    for _ in range(10):
+        u = "https://apis.roblox.com/explore-api/v1/get-sorts?sessionId=%s&device=%s&country=%s" % (SID, device, country)
+        if token:
+            u += "&sortsPageToken=" + urllib.parse.quote(token)
+        r = http(u)
+        if not r:
+            break
+        for s in r.get("sorts", []):
+            if s.get("contentType") != "Games":
+                continue
+            games = list(s.get("games") or [])
+            if deep:
                 tk = None
                 for _p in range(CFG["sort_pages"]):
-                    cu = ("https://apis.roblox.com/explore-api/v1/get-sort-content?sessionId=%s&sortId=%s&device=%s&country=all"
-                          % (SID, s["sortId"], device))
+                    cu = ("https://apis.roblox.com/explore-api/v1/get-sort-content?sessionId=%s&sortId=%s&device=%s&country=%s"
+                          % (SID, s["sortId"], device, country))
                     if tk:
                         cu += "&pageToken=" + urllib.parse.quote(tk)
                     cr = http(cu)
@@ -75,43 +77,65 @@ def sorts_games():
                     tk = cr.get("nextPageToken")
                     if not tk:
                         break
-                    time.sleep(0.2)
-                for g in games:
-                    if g.get("universeId"):
-                        out.setdefault(g["universeId"], dict(name=g.get("name"), place=g.get("rootPlaceId"),
-                                                            playing=g.get("playerCount") or 0, via="sort:" + s["sortId"]))
-            token = r.get("nextSortsPageToken")
-            if not token:
-                break
-        if got_sorts:
+            for g in games:
+                if g.get("universeId"):
+                    out.setdefault(g["universeId"], dict(name=g.get("name"), place=g.get("rootPlaceId"),
+                                                        playing=g.get("playerCount") or 0,
+                                                        via="chart:%s:%s" % (country, s["sortId"])))
+        token = r.get("nextSortsPageToken")
+        if not token:
             break
     return out
 
 
-def search_games():
-    """Поиск Roblox режет по 429 пачки запросов: берём по N слов за прогон по кругу, с паузой, и бросаем после 3 отказов подряд."""
+def sorts_games():
+    """Мировые чарты + чарты по странам: у каждой страны свои «растущие», вместе — в 2,3 раза больше игр, чем без страны."""
     out = {}
-    qs, n = CFG["queries"], CFG.get("queries_per_run", 14)
-    start = (datetime.now(timezone.utc).hour * n) % len(qs)
-    batch = [qs[(start + i) % len(qs)] for i in range(min(n, len(qs)))]
+    for device in CFG["devices"]:
+        for u, v in charts("all", device, deep=True).items():
+            out.setdefault(u, v)
+    n_world = len(out)
+    for c in CFG.get("countries", []):
+        for u, v in charts(c, "phone", deep=False).items():
+            out.setdefault(u, v)
+    print("чарты: мир %d, со странами %d" % (n_world, len(out)), file=sys.stderr, flush=True)
+    return out, n_world
+
+
+def search_games(st):
+    """omni-search пускает ~1 запрос в 30 с (x-ratelimit-limit 1;w=60 с облачного адреса). Берём N слов за прогон по кругу
+    (курсор в state), пейсим 31 с, при 429 ждём окно и повторяем один раз."""
+    out = {}
+    qs, n = CFG["queries"], CFG.get("queries_per_run", 0)
+    if n <= 0:
+        return out
+    cur = st["meta"].get("qcur", 0) % len(qs)
+    batch = [qs[(cur + i) % len(qs)] for i in range(min(n, len(qs)))]
+    st["meta"]["qcur"] = (cur + len(batch)) % len(qs)
+    gap = CFG.get("search_gap_s", 31)
     fails = 0
     for q in batch:
-        r = http("https://apis.roblox.com/search-api/omni-search?searchQuery=%s&sessionId=%s&pageType=all"
-                 % (urllib.parse.quote(q), SID), tries=1)
+        r = None
+        for attempt in (1, 2):
+            r = http("https://apis.roblox.com/search-api/omni-search?searchQuery=%s&sessionId=%s&pageType=all"
+                     % (urllib.parse.quote(q), SID), tries=1)
+            if r is not None:
+                break
+            time.sleep(gap)
         if r is None:
             fails += 1
-            if fails >= 3:
-                print("  ! поиск режет (429), остановлен после %s" % q, file=sys.stderr, flush=True)
+            if fails >= 2:
+                print("  ! поиск недоступен, остановлен на %r" % q, file=sys.stderr, flush=True)
                 break
-            time.sleep(5)
             continue
         fails = 0
-        for grp in (r or {}).get("searchResults", []):
+        for grp in r.get("searchResults", []):
             for c in grp.get("contents", []):
                 if c.get("contentType") == "Game" and not c.get("isSponsored") and c.get("universeId"):
                     out.setdefault(c["universeId"], dict(name=c.get("name"), place=c.get("rootPlaceId"),
                                                          playing=c.get("playerCount") or 0, via="search:" + q))
-        time.sleep(1.5)
+        print("  поиск %r: всего найдено %d" % (q, len(out)), file=sys.stderr, flush=True)
+        time.sleep(gap)
     return out
 
 
@@ -326,9 +350,8 @@ def tg(text):
 def run(dry=False):
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     st = load_state()
-    found = sorts_games()
-    n_sort = len(found)
-    for u, v in search_games().items():
+    found, n_sort = sorts_games()
+    for u, v in search_games(st).items():
         found.setdefault(u, v)
     print("кандидатов: %d (из чартов %d)" % (len(found), n_sort), file=sys.stderr)
     if n_sort < 30:
@@ -354,10 +377,10 @@ def run(dry=False):
         add_point(g, now, m.get("playing") or 0)
     prune(st, now)
     alerts = detect(st, now)
-    if not st["meta"].get("init"):
+    if st["meta"].get("baseline") != CFG.get("baseline_version", 1):
         # первый прогон: то, что уже есть в чартах, шлём сводками по видам (не сотней пингов) — выбираете сами
         print("первый прогон: %d тревог — сводки" % len(alerts), file=sys.stderr)
-        st["meta"]["init"] = iso(now)
+        st["meta"]["baseline"] = CFG.get("baseline_version", 1)
         if not dry:
             tg("🛰 Дозор запущен. Слежу за %d играми. Ниже — всё, что уже сейчас подходит под правила (сводки по видам). Дальше — по одному." % len(st["games"]))
         by = {}

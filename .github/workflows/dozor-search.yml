@@ -1,0 +1,40 @@
+name: dozor-search
+on:
+  schedule:
+    - cron: "37 */8 * * *"    # 3 раза в сутки: полный прогон + поиск по 8 словам (лимит поиска ~1 запрос / 30 с)
+  workflow_dispatch: {}
+concurrency:
+  group: dozor
+  cancel-in-progress: false
+permissions:
+  contents: write
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@v4
+      - name: restore state
+        uses: actions/checkout@v4
+        continue-on-error: true      # первой ветки state ещё нет
+        with:
+          ref: state
+          path: state
+      - name: run
+        env:
+          PYTHONUNBUFFERED: "1"
+          DOZOR_QUERIES: "8"
+          DOZOR_BUDGET: "800"
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT: ${{ secrets.TG_CHAT }}
+        run: python3 dozor.py run
+      - name: save state
+        if: always()
+        run: |
+          mkdir -p state && cd state
+          rm -rf .git
+          git init -q -b state
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          git add -A
+          git -c user.name=dozor -c user.email=dozor@users.noreply.github.com commit -qm "state $(date -u +%FT%TZ)"
+          git push -q -f origin state
