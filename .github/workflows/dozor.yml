@@ -22,6 +22,7 @@ jobs:
           path: state
       - name: run
         env:
+          PYTHONUNBUFFERED: "1"
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT: ${{ secrets.TG_CHAT }}
         run: python3 dozor.py run

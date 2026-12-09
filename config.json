@@ -1,6 +1,8 @@
 {
   "devices": ["high_end_phone", "computer"],
   "sort_pages": 3,
+  "budget_s": 480,
+  "queries_per_run": 14,
   "keep_hours": 72,
   "track_max_age_days": 21,
   "detect": {

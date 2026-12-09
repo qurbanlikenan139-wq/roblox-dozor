@@ -25,12 +25,18 @@ RANK = {"SPROUT": 1, "SEED": 2, "HOT": 3}
 
 
 # ---------------------------------------------------------------- сеть
+START = time.time()
+
+
 def http(url, post=None, tries=3):
     data = json.dumps(post).encode() if post is not None else None
     req = urllib.request.Request(url, data=data, headers=dict(UA, **{"Content-Type": "application/json"}))
     for i in range(tries):
+        if time.time() - START > CFG.get("budget_s", 480) and "telegram" not in url:
+            print("  ! бюджет времени вышел, пропуск " + url[:60], file=sys.stderr, flush=True)
+            return None
         try:
-            return json.loads(urllib.request.urlopen(req, timeout=30).read().decode())
+            return json.loads(urllib.request.urlopen(req, timeout=20).read().decode())
         except Exception as e:
             code = getattr(e, "code", 0)
             if code in (400, 403, 404, 422) or i == tries - 1:
@@ -83,16 +89,29 @@ def sorts_games():
 
 
 def search_games():
+    """Поиск Roblox режет по 429 пачки запросов: берём по N слов за прогон по кругу, с паузой, и бросаем после 3 отказов подряд."""
     out = {}
-    for q in CFG["queries"]:
+    qs, n = CFG["queries"], CFG.get("queries_per_run", 14)
+    start = (datetime.now(timezone.utc).hour * n) % len(qs)
+    batch = [qs[(start + i) % len(qs)] for i in range(min(n, len(qs)))]
+    fails = 0
+    for q in batch:
         r = http("https://apis.roblox.com/search-api/omni-search?searchQuery=%s&sessionId=%s&pageType=all"
-                 % (urllib.parse.quote(q), SID))
+                 % (urllib.parse.quote(q), SID), tries=1)
+        if r is None:
+            fails += 1
+            if fails >= 3:
+                print("  ! поиск режет (429), остановлен после %s" % q, file=sys.stderr, flush=True)
+                break
+            time.sleep(5)
+            continue
+        fails = 0
         for grp in (r or {}).get("searchResults", []):
             for c in grp.get("contents", []):
                 if c.get("contentType") == "Game" and not c.get("isSponsored") and c.get("universeId"):
                     out.setdefault(c["universeId"], dict(name=c.get("name"), place=c.get("rootPlaceId"),
                                                          playing=c.get("playerCount") or 0, via="search:" + q))
-        time.sleep(0.25)
+        time.sleep(1.5)
     return out
 
 
@@ -334,12 +353,37 @@ def run(dry=False):
     prune(st, now)
     alerts = detect(st, now)
     if not st["meta"].get("init"):
-        # первый прогон: всё, что уже в чартах, пометили как виденное, но молчим
-        print("первый прогон: %d тревог подавлено (базовая линия)" % len(alerts), file=sys.stderr)
-        alerts = []
+        # первый прогон: то, что уже есть в чартах, шлём сводками по видам (не сотней пингов) — выбираете сами
+        print("первый прогон: %d тревог — сводки" % len(alerts), file=sys.stderr)
         st["meta"]["init"] = iso(now)
         if not dry:
-            tg("🛰 Дозор запущен. Базовая линия снята: слежу за %d играми. Дальше — только новое." % len(st["games"]))
+            tg("🛰 Дозор запущен. Слежу за %d играми. Ниже — всё, что уже сейчас подходит под правила (сводки по видам). Дальше — по одному." % len(st["games"]))
+        by = {}
+        for a in alerts:
+            by.setdefault(a["kind"], []).append(a)
+        for kind in ("HOT", "SEED", "SPROUT", "CLIMB", "FAMILY"):
+            items = by.get(kind, [])
+            if not items:
+                continue
+            if kind != "FAMILY":
+                items.sort(key=lambda a: -a["p"])
+            chunk, size = ["<b>%s — сейчас %d</b>" % (kind, len(items))], 0
+            for a in items:
+                if kind == "FAMILY":
+                    line = "🌊 %s (n=%d, лидер %s)" % (html.escape(a["key"][2:]), len(a["lst"]), "{:,}".format(a["lst"][0][0]))
+                else:
+                    line = '• <a href="https://www.roblox.com/games/%s">%s</a> — %s, %.0f дн' % (
+                        a["g"]["place"], html.escape(a["g"]["name"][:40]), "{:,}".format(a["p"]), a["age"])
+                if size + len(line) > 3500:
+                    if not dry:
+                        tg("\n".join(chunk)); time.sleep(1)
+                    chunk, size = ["<b>%s (продолжение)</b>" % kind], 0
+                chunk.append(line); size += len(line)
+            if dry:
+                print(re.sub(r"<[^>]+>", "", "\n".join(chunk)))
+            else:
+                tg("\n".join(chunk)); time.sleep(1)
+        alerts = []
     alerts.sort(key=lambda a: -(RANK.get(a["kind"], 4)))
     sent = 0
     for a in alerts:
