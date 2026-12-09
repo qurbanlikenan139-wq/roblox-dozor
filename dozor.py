@@ -355,6 +355,11 @@ def tg(text):
 def run(dry=False):
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     st = load_state()
+    last = st["meta"].get("last_run")
+    if last and (now - parse(last)).total_seconds() > CFG.get("gap_alert_h", 3) * 3600 and not dry:
+        tg("⚠️ Дозор: был простой %.1f ч (прошлый прогон %s UTC). Тревоги за это время могли быть пропущены — см. чарты вручную." % (
+            (now - parse(last)).total_seconds() / 3600, last[:16].replace("T", " ")))
+    st["meta"]["last_run"] = iso(now)
     found, n_sort = sorts_games()
     for u, v in search_games(st).items():
         found.setdefault(u, v)

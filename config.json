@@ -6,6 +6,7 @@
   "budget_s": 540,
   "queries_per_run": 0,
   "min_lookup": 300,
+  "gap_alert_h": 3,
   "search_gap_s": 31,
   "keep_hours": 72,
   "track_max_age_days": 21,
