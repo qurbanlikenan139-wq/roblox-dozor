@@ -19,6 +19,22 @@
   },
   "climb": { "age": 30, "milestones": [10000, 30000, 60000, 100000], "rocket": 2.0, "rocket_max": 150000, "gate_low": 1.5, "age_low": 21 },
   "family": { "age": 14, "min_each": 300, "min_n": 3, "min_leader": 1500 },
+  "tizzy": {
+    "rt_daily": 44,
+    "cand_every_h": 3,
+    "cand_calls": [
+      "/games/screen?max_age_days=14&min_playing=500&sort=change_24h&limit=25",
+      "/games/screen?max_age_days=10&min_playing=300&sort=newest&limit=25",
+      "/games/rising?range=7d&limit=25"
+    ],
+    "daily_hour": 6,
+    "trend_min_new": 150, "trend_growth": 1.3, "trend_min_playing": 20000, "trend_max_share": 0.9, "trend_top": 3,
+    "skip_words": ["simulator", "tycoon", "obby", "game", "games", "update", "new", "roblox", "tower", "defense", "world", "city", "life", "the", "and", "of", "to", "in", "my", "your"],
+    "genre_max_games": 120, "genre_lead": 20, "genre_min_playing": 100000, "sub_lead": 50, "sub_min_playing": 50000,
+    "mechanics": ["+1", "steal", "snipe", "throw", "fling", "grow", "hatch", "escape", "dig", "merge"],
+    "itch_genres": ["simulation", "action", "adventure", "puzzle", "strategy"],
+    "itch_take": 6
+  },
   "queries": [
     "steal a", "steal an", "steal a brainrot", "steal an egg", "break and steal", "for animals", "for brainrots", "for eggs",
     "throw", "snipe", "shoot", "kick", "launch", "catch", "hatch", "egg", "pets", "grow a", "garden",

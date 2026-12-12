@@ -15,6 +15,7 @@
 """
 import sys, os, re, json, time, uuid, html, sqlite3, urllib.request, urllib.parse
 from datetime import datetime, timedelta, timezone
+import tizzy
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CFG = json.load(open(os.path.join(HERE, "config.json"), encoding="utf-8"))
@@ -335,8 +336,10 @@ def fmt(a, now):
     if a["g6"]:
         gr += " · ×%.1f за 6 ч" % a["g6"]
     fam = [k for k in keys(g["name"])]
-    return '%s <a href="https://www.roblox.com/games/%s">%s</a>\n%s онлайн · %.1f дн%s\nшаблон: %s' % (
-        icon, g["place"], e(g["name"][:60]), "{:,}".format(a["p"]), a["age"], gr, e(", ".join(k[2:] for k in fam) or "—"))
+    sp = tizzy.spine(g["name"])
+    spl = ("\nмеханика «%s» × новая тема «%s» (метод 5 Tizzy)" % (e(sp[0]), e(sp[1]))) if sp else ""
+    return '%s <a href="https://www.roblox.com/games/%s">%s</a>\n%s онлайн · %.1f дн%s\nшаблон: %s%s' % (
+        icon, g["place"], e(g["name"][:60]), "{:,}".format(a["p"]), a["age"], gr, e(", ".join(k[2:] for k in fam) or "—"), spl)
 
 
 def tg(text):
@@ -363,6 +366,11 @@ def run(dry=False):
     found, n_sort = sorts_games()
     for u, v in search_games(st).items():
         found.setdefault(u, v)
+    try:
+        for u, v in tizzy.candidates(st, now).items():
+            found.setdefault(u, v)
+    except Exception as ex:
+        print("  ! RoTerminal-кандидаты: %s" % ex, file=sys.stderr)
     print("кандидатов: %d (из чартов %d)" % (len(found), n_sort), file=sys.stderr)
     if n_sort < 30:
         last = st["meta"].get("broken_alert")
@@ -431,6 +439,11 @@ def run(dry=False):
         elif tg(text):
             sent += 1
         time.sleep(0.5)
+    # методы из видео Tizzy (темы, жанры, itch.io) — раз в сутки, отдельный сбой не валит прогон
+    try:
+        tizzy.daily(st, now, dry=dry)
+    except Exception as ex:
+        print("  ! методы Tizzy: %s" % ex, file=sys.stderr)
     # пульс раз в сутки
     day = now.strftime("%Y-%m-%d")
     if now.hour >= 6 and st["meta"].get("pulse") != day:
@@ -533,8 +546,17 @@ def loop(total_min, every_min):
     print("цепочка: время вышло, %d кругов" % n, file=sys.stderr, flush=True)
 
 
+tizzy.setup(http=http, tg=tg, cfg=CFG["tizzy"], cfg_root=CFG, iso=iso, parse=parse, tokens=tokens)
+
 if __name__ == "__main__":
-    if len(sys.argv) >= 2 and sys.argv[1] == "replay":
+    if len(sys.argv) >= 2 and sys.argv[1] == "methods":
+        # проверка новых методов отдельно от Roblox: python dozor.py methods [--send]; состояние не сохраняется
+        _now = datetime.now(timezone.utc).replace(tzinfo=None)
+        _st = load_state()
+        _st["meta"].pop("rt", None)
+        print("кандидатов RoTerminal:", len(tizzy.candidates(_st, _now)))
+        tizzy.daily(_st, _now, dry="--send" not in sys.argv, force=True)
+    elif len(sys.argv) >= 2 and sys.argv[1] == "replay":
         replay(sys.argv[2])
     elif len(sys.argv) >= 2 and sys.argv[1] == "loop":
         loop(int(sys.argv[2]), int(sys.argv[3]))
